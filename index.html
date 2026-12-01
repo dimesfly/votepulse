@@ -839,6 +839,8 @@ service cloud.firestore {
       currentIp: '192.168.1.101',
       activeView: 'topics',
       selectedTopicId: null,
+      pendingVoteTopicId: null,
+      isInitialSyncDone: false,
       resultsSortByVotes: false,
       chartInstance: null,
       topicToDeleteId: null,
@@ -897,7 +899,9 @@ service cloud.firestore {
     // Real-time Cloud Firestore synchronization
     function initDatabaseSync() {
       if (!db) {
+        state.isInitialSyncDone = true;
         updateDatabaseStatusBadge(false, '本機儲存模式 (未載入 Firebase)');
+        resolvePendingVoteRoute(true);
         return;
       }
 
@@ -905,6 +909,11 @@ service cloud.firestore {
         db.collection('voting_topics').onSnapshot((snapshot) => {
           state.isFirestoreConnected = true;
           updateDatabaseStatusBadge(true);
+
+          const isFromCache = snapshot.metadata && snapshot.metadata.fromCache;
+          if (!isFromCache) {
+            state.isInitialSyncDone = true;
+          }
 
           if (!snapshot.empty) {
             const validRemoteTopics = [];
@@ -932,15 +941,29 @@ service cloud.firestore {
             validRemoteTopics.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
             state.topics = validRemoteTopics;
             saveTopicsToLocal(validRemoteTopics);
-            refreshCurrentView();
+
+            if (state.pendingVoteTopicId) {
+              resolvePendingVoteRoute(!isFromCache);
+            } else {
+              refreshCurrentView();
+            }
           } else {
+            // Ignore empty local cache snapshot while waiting for server response
+            if (isFromCache) {
+              return;
+            }
             state.topics = [];
             saveTopicsToLocal([]);
-            refreshCurrentView();
+            if (state.pendingVoteTopicId) {
+              resolvePendingVoteRoute(true);
+            } else {
+              refreshCurrentView();
+            }
           }
         }, (error) => {
           console.warn("Firestore snapshot notice:", error);
           state.isFirestoreConnected = false;
+          state.isInitialSyncDone = true;
           let noticeReason = '已啟用本機儲存保護';
           if (error && error.code === 'permission-denied') {
             noticeReason = '權限未開放 (點擊查看教學)';
@@ -949,11 +972,28 @@ service cloud.firestore {
             noticeReason = '資料庫尚未初始化';
           }
           updateDatabaseStatusBadge(false, noticeReason);
+          resolvePendingVoteRoute(true);
         });
       } catch (err) {
         console.warn("Firestore setup exception:", err);
         state.isFirestoreConnected = false;
+        state.isInitialSyncDone = true;
         updateDatabaseStatusBadge(false, '連線異常，本機正常運作');
+        resolvePendingVoteRoute(true);
+      }
+    }
+
+    function resolvePendingVoteRoute(isFinalCheck) {
+      if (!state.pendingVoteTopicId) return;
+      const targetId = state.pendingVoteTopicId;
+      const found = state.topics.find((t) => t.id === targetId);
+      if (found) {
+        state.pendingVoteTopicId = null;
+        switchView('vote', found.id);
+      } else if (isFinalCheck) {
+        state.pendingVoteTopicId = null;
+        showToast('找不到指定的投票主題（可能已刪除或連結無效）', 'error');
+        switchView('topics');
       }
     }
 
@@ -1506,9 +1546,43 @@ service cloud.firestore {
     }
 
     // Render Vote View
+    function showVoteLoadingState(topicId) {
+      state.selectedTopicId = topicId;
+      document.getElementById('vote-card-title').textContent = '正在載入投票主題...';
+      document.getElementById('vote-card-desc').textContent = '正在從雲端同步最新投票資訊，請稍候...';
+      document.getElementById('vote-card-created-at').textContent = '';
+
+      const statusBadge = document.getElementById('vote-card-status-badge');
+      statusBadge.textContent = '資料載入中';
+      statusBadge.className = 'px-2 sm:px-2.5 py-0.5 rounded-full text-[11px] sm:text-xs font-semibold bg-slate-100 text-slate-600 select-none';
+
+      document.getElementById('vote-card-type-badge').textContent = '同步中';
+      document.getElementById('vote-card-max-badge').classList.add('hidden');
+
+      const noticeBox = document.getElementById('vote-status-notice-box');
+      noticeBox.className = 'p-3.5 sm:p-4 mx-4 sm:mx-6 mt-4 sm:mt-6 rounded-xl border bg-indigo-50/60 border-indigo-100 text-indigo-900 flex items-center gap-3';
+      noticeBox.innerHTML = `
+        <div class="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin flex-shrink-0"></div>
+        <p class="text-xs sm:text-sm font-medium">正在連線取得主題選項，請稍候...</p>
+      `;
+
+      document.getElementById('vote-section-label').textContent = '選項載入中：';
+      document.getElementById('vote-options-container').innerHTML = '';
+      const submitBtn = document.getElementById('btn-submit-vote');
+      submitBtn.disabled = true;
+      submitBtn.className = 'w-full sm:w-auto px-6 py-2.5 bg-slate-100 text-slate-400 font-medium text-xs sm:text-sm rounded-xl cursor-not-allowed flex items-center justify-center gap-2';
+      submitBtn.textContent = '載入中...';
+      document.getElementById('vote-selection-hint').textContent = '資料同步完成後即可進行投票';
+    }
+
+    // Render Vote View
     function renderVoteView(topicId) {
       const topic = state.topics.find((t) => t.id === topicId);
       if (!topic) {
+        if (state.pendingVoteTopicId === topicId && !state.isInitialSyncDone) {
+          showVoteLoadingState(topicId);
+          return;
+        }
         showToast('找不到指定投票主題', 'error');
         switchView('topics');
         return;
@@ -2482,12 +2556,48 @@ service cloud.firestore {
 
     // Handle Hash Routing
     function handleHashRouting() {
-      const hash = window.location.hash;
+      const rawHash = window.location.hash || '';
+      let hash = rawHash;
+      try {
+        hash = decodeURIComponent(rawHash);
+      } catch (e) {}
+
       if (hash && hash.startsWith('#vote-')) {
-        const topicId = hash.replace('#vote-', '');
+        const topicId = hash.replace('#vote-', '').split('?')[0].split('&')[0].trim();
+        if (!topicId) return false;
+
         const topic = state.topics.find((t) => t.id === topicId);
         if (topic) {
+          state.pendingVoteTopicId = null;
           switchView('vote', topic.id);
+          return true;
+        }
+
+        // Topic not yet in local state: keep user on vote view and wait for Firestore sync
+        if (!state.isInitialSyncDone && db) {
+          state.pendingVoteTopicId = topicId;
+          switchView('vote', topicId);
+
+          // Fast direct document lookup in parallel with collection listener
+          db.collection('voting_topics').doc(topicId).get().then((doc) => {
+            if (doc.exists && state.pendingVoteTopicId === topicId) {
+              const data = doc.data() || {};
+              if (data.isDeleted === true || state.deletedTopicIds.has(doc.id)) {
+                resolvePendingVoteRoute(true);
+                return;
+              }
+              const fetchedTopic = { id: doc.id, ...data };
+              if (!state.topics.some((t) => t.id === fetchedTopic.id)) {
+                state.topics.unshift(fetchedTopic);
+                saveTopicsToLocal(state.topics);
+              }
+              state.pendingVoteTopicId = null;
+              switchView('vote', fetchedTopic.id);
+            }
+          }).catch((err) => {
+            console.warn('Direct topic fetch notice:', err);
+          });
+
           return true;
         }
       }
